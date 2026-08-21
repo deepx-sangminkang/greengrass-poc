@@ -45,10 +45,13 @@ Metadata:
 Parameters:
   ImageId:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
-    Default: /aws/service/marketplace/prod-ei6ws54bjw7to/dx-compiler-automation-2.3.0
+    Default: /aws/service/marketplace/prod-w3itlxbo76pdo/1.0.3-dx-com_v2.4.0-dx-runtime_v2.4.0
     Description: >-
-      SSM Parameter path for the DX Compiler AMI. Automatically resolves to
-      the correct region-specific AMI ID from AWS Marketplace subscription.
+      SSM Parameter path for the DX Compiler AMI published under this product
+      listing (DEEPX Greengrass Solution, prod-w3itlxbo76pdo). Automatically
+      resolves to the correct region-specific AMI ID from the AWS Marketplace
+      subscription for this product. Bump this path when publishing a new
+      listing version.
     ConstraintDescription: Must be a valid SSM Parameter path or AMI ID.
 
   ModelBucketName:
