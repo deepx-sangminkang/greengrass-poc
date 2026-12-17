@@ -317,7 +317,7 @@ Resources:
 
                   export GST_PLUGIN_PATH="$GST_PLUGIN_DIR:$GST_PLUGIN_PATH"
                   export LD_LIBRARY_PATH="$GST_PLUGIN_DIR:/usr/local/share/gstdxstream/lib:$LD_LIBRARY_PATH"
-                  export PATH="/usr/local/share/gstdxstream/bin:/usr/local/bin:$PATH"
+                  export PATH="/usr/local/share/gstdxstream/bin:/usr/local/bin:$PATH:/usr/sbin:/sbin"
 
                   # Public S3 base URL + artifact keys. Downloads use unauthenticated HTTPS, so no
                   # S3 IAM grant on the token-exchange role is required (the bucket is public).
@@ -328,57 +328,133 @@ Resources:
                   DXSTREAM_TARBALL="dx_stream.tar.gz"
                   DXRT_CLI="/usr/local/bin/dxrt-cli"
 
-                  # Every deployment reinstalls all four targets unconditionally (no
-                  # version/presence skip checks): --reinstall forces apt to reinstall
-                  # same-version .debs instead of reporting "already newest".
-                  # Fail hard so a broken install marks the component BROKEN rather
-                  # than silently continuing.
+                  # Version-aware install: each target is installed only when what is on the
+                  # device differs from the artifact being deployed. The wanted version is read
+                  # from the artifact itself (deb control fields, `dxrt-cli -g fw.bin`,
+                  # dx_stream/release.ver), so there is no second copy of the version to keep in
+                  # step. To force a full reinstall on one device, create the marker file below;
+                  # the next install run reinstalls everything and then removes it.
+                  # DX_RUNTIME_DRY_RUN=1 (test harness only) evaluates the plan without installing.
+                  STATE_DIR="/var/lib/deepx"
+                  FORCE_MARKER="$STATE_DIR/dx-runtime.force"
+                  FORCE=0
+                  if [ -e "$FORCE_MARKER" ]; then
+                    FORCE=1
+                    echo "Force marker $FORCE_MARKER present: reinstalling every target."
+                  fi
+
+                  # Fail hard so a broken install marks the component BROKEN rather than
+                  # silently continuing.
                   set -e
 
-                  sudo apt-get update
-                  sudo apt-get install -y curl tar ca-certificates
+                  # Always refresh apt lists: the driver/dx_rt debs and dx_stream install.sh pull
+                  # dependencies (dkms, linux-headers for the running kernel, build-essential).
+                  if [ -z "$DX_RUNTIME_DRY_RUN" ]; then
+                    sudo apt-get update
+                    sudo apt-get install -y curl tar ca-certificates
+                  fi
 
                   WORK_DIR="$(mktemp -d)"
                   cd "$WORK_DIR"
 
                   fetch() ( curl -fSL --retry 3 -o "$2" "$1" )
 
+                  # Installed version of a dpkg package, empty when not installed.
+                  installed_ver() ( dpkg-query -s "$1" 2>/dev/null | grep -q '^Status: install ok installed' && dpkg-query -s "$1" | sed -n 's/^Version: //p' || true )
+
+                  # "v2.7.6 (build: llm242)" (dx_rt >= 3.5) or "v2.7.6-llm242" (3.4) from
+                  # `dxrt-cli -s` -> "2.7.6-llm242", the same form `dxrt-cli -g` prints for a
+                  # firmware file. One line per distinct version across all NPUs, so a host whose
+                  # devices disagree never matches. Empty when no device answers.
+                  device_fw() ( "$DXRT_CLI" -s 2>/dev/null | sed -n 's/^.*FW version *: *v//p' | sed 's/ (build: \(.*\))$/-\1/' | tr -d ' ' | sort -u || true )
+                  file_fw() ( "$DXRT_CLI" -g "$1" 2>/dev/null | sed -n 's/^Firmware Ver: *//p' | head -n 1 | tr -d ' ' || true )
+
+                  # "  Version                  3.1.0" from gst-inspect; empty when not registered.
+                  installed_dxstream() ( gst-inspect-1.0 dxstream 2>/dev/null | sed -n 's/^ *Version  *//p' | head -n 1 | tr -d ' ' || true )
+
+                  # needs NAME WANT HAVE -> exit 0 when the target must be (re)installed.
+                  needs() (
+                    if [ "$FORCE" = 1 ]; then echo "$1: forced"; exit 0; fi
+                    if [ -z "$2" ]; then echo "$1: wanted version unknown, installing"; exit 0; fi
+                    if [ "$2" = "$3" ]; then echo "$1: $3 already installed, skipping"; exit 1; fi
+                    echo "$1: installed '$3' -> wanted '$2', installing"
+                    exit 0
+                  )
+
                   # Build/flash order: dx_rt_npu_linux_driver -> dx_rt -> dx_fw -> dx_stream
 
-                  # 1) NPU Linux driver (DKMS .deb). DKMS builds the module against the running
-                  # kernel, so pull kernel headers + dkms first (best-effort: the .deb install
-                  # surfaces the real error if headers for this exact kernel are unavailable).
-                  echo "Installing NPU driver from $ARTIFACT_BASE_URL/$DRIVER_DEB"
+                  # 1) NPU Linux driver (DKMS .deb). Also reinstall when the package is current
+                  # but no module exists for the running kernel (e.g. after a kernel upgrade).
                   fetch "$ARTIFACT_BASE_URL/$DRIVER_DEB" "$DRIVER_DEB"
-                  sudo apt-get install -y dkms "linux-headers-$(uname -r)" || true
-                  sudo apt-get install -y --reinstall "./$DRIVER_DEB"
+                  DRV_PKG="$(dpkg-deb -f "$DRIVER_DEB" Package)"
+                  DRV_WANT="$(dpkg-deb -f "$DRIVER_DEB" Version)"
+                  DRV_HAVE="$(installed_ver "$DRV_PKG")"
+                  if ! modinfo -n dxrt_driver >/dev/null 2>&1; then
+                    DRV_HAVE="$DRV_HAVE (no module for $(uname -r))"
+                  fi
+                  if needs driver "$DRV_WANT" "$DRV_HAVE"; then
+                    if [ -z "$DX_RUNTIME_DRY_RUN" ]; then
+                      # DKMS builds the module against the running kernel, so pull kernel headers +
+                      # dkms first (best-effort: the .deb install surfaces the real error if headers
+                      # for this exact kernel are unavailable).
+                      sudo apt-get install -y dkms "linux-headers-$(uname -r)" || true
+                      sudo apt-get install -y --reinstall --allow-downgrades "./$DRIVER_DEB"
+                    fi
+                  fi
 
-                  # 2) dx_rt (staging release/3.4.0, prebuilt Debian binary package libdxrt-bin).
-                  # Arch-specific prebuilt package: dpkg's arch name matches the .deb suffix
-                  # exactly on Debian/Ubuntu (amd64 / arm64). apt-get resolves Depends and
-                  # runs the postinst (ldconfig + dx_engine wheel into the system python3).
+                  # 2) dx_rt (prebuilt Debian binary package libdxrt-bin). dpkg's arch name
+                  # matches the .deb suffix exactly on Debian/Ubuntu (amd64 / arm64). The
+                  # postinst only runs ldconfig and stages the per-ABI dx_engine wheels under
+                  # /usr/share/libdxrt-bin/python; dxrt-cli and libdxrt.so work without them.
                   DXRT_DEB="libdxrt-bin_$DXRT_DEB_VERSION""_$(dpkg --print-architecture).deb"
-                  echo "Installing dx_rt Debian package from $ARTIFACT_BASE_URL/$DXRT_DEB"
                   fetch "$ARTIFACT_BASE_URL/$DXRT_DEB" "$DXRT_DEB"
-                  sudo apt-get install -y --reinstall "./$DXRT_DEB"
-                  cd "$WORK_DIR"
+                  DXRT_PKG="$(dpkg-deb -f "$DXRT_DEB" Package)"
+                  DXRT_WANT="$(dpkg-deb -f "$DXRT_DEB" Version)"
+                  DXRT_CHANGED=0
+                  if needs dx_rt "$DXRT_WANT" "$(installed_ver "$DXRT_PKG")"; then
+                    DXRT_CHANGED=1
+                    if [ -z "$DX_RUNTIME_DRY_RUN" ]; then
+                      sudo apt-get install -y --reinstall --allow-downgrades "./$DXRT_DEB"
+                    fi
+                  fi
 
-                  # 3) dx_fw (requires dx_rt: flashed via dxrt-cli).
-                  echo "Flashing firmware from $ARTIFACT_BASE_URL/$FW_BIN"
+                  # 3) dx_fw (requires dx_rt: read and flashed via dxrt-cli). Compared including
+                  # the build suffix, so a device running a different firmware build of the
+                  # same version (e.g. 2.7.6-llm242) is reflashed to the deployed firmware.
                   fetch "$ARTIFACT_BASE_URL/$FW_BIN" "$FW_BIN"
-                  sudo "$DXRT_CLI" -u "$FW_BIN"
+                  if needs firmware "$(file_fw "$FW_BIN")" "$(device_fw)"; then
+                    if [ -z "$DX_RUNTIME_DRY_RUN" ]; then
+                      sudo "$DXRT_CLI" -u "$FW_BIN"
+                    fi
+                  fi
 
-                  # 4) dx_stream (staging branch, prebuilt tarball). NOTE: dx_stream install.sh
-                  # installs every dependency by default and has NO --all flag -- it hard-errors
-                  # (exit 1) on unknown arguments -- so it must be invoked with no arguments.
-                  echo "Installing dx_stream from $ARTIFACT_BASE_URL/$DXSTREAM_TARBALL"
+                  # 4) dx_stream (prebuilt tarball). Rebuilt when dx_rt changed too, because the
+                  # plugin links against libdxrt. install.sh installs every dependency by default
+                  # and hard-errors (exit 1) on unknown arguments, so call it with no arguments.
                   fetch "$ARTIFACT_BASE_URL/$DXSTREAM_TARBALL" "$DXSTREAM_TARBALL"
                   rm -rf dx_stream
                   tar xzf "$DXSTREAM_TARBALL"
-                  cd dx_stream
-                  ./install.sh
-                  ./build.sh
-                  cd "$WORK_DIR"
+                  DXS_WANT="$(sed 's/^v//' dx_stream/release.ver 2>/dev/null | head -n 1 | tr -d ' \r' || true)"
+                  DXS_HAVE="$(installed_dxstream)"
+                  if [ "$DXRT_CHANGED" = 1 ] && [ -n "$DXS_HAVE" ]; then
+                    DXS_HAVE="$DXS_HAVE (dx_rt changed)"
+                  fi
+                  if needs dx_stream "$DXS_WANT" "$DXS_HAVE"; then
+                    if [ -z "$DX_RUNTIME_DRY_RUN" ]; then
+                      cd dx_stream
+                      ./install.sh
+                      ./build.sh
+                      cd "$WORK_DIR"
+                    fi
+                  fi
+
+                  if [ -z "$DX_RUNTIME_DRY_RUN" ]; then
+                    sudo mkdir -p "$STATE_DIR"
+                    printf 'driver=%s\ndx_rt=%s\nfirmware=%s\ndx_stream=%s\n' "$DRV_WANT" "$DXRT_WANT" "$(device_fw)" "$(installed_dxstream)" | sudo tee "$STATE_DIR/dx-runtime.ver"
+                    sudo rm -f "$FORCE_MARKER"
+                  fi
+                  cd /
+                  rm -rf "$WORK_DIR"
               run: "echo \"All DX-Runtime targets have been installed successfully.\""
             Artifacts: []
         Lifecycle: {}

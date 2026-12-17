@@ -64,7 +64,13 @@ all compute uses IAM roles.
   `dxrt-driver-dkms_2.5.1-2_all.deb`, `libdxrt-bin_3.4.0_{amd64,arm64}.deb` (dx_rt prebuilt
   Debian package), `fw.bin`, and `dx_stream.tar.gz`. On first deployment it installs the NPU
   driver and dx_rt via `apt`, builds dx_stream from source, and flashes the firmware
-  (`dxrt-cli -u fw.bin`), in the order driver → dx_rt → dx_fw → dx_stream. This requires
+  (`dxrt-cli -u fw.bin`), in the order driver → dx_rt → dx_fw → dx_stream. On later runs
+  each target is skipped when the device already has the version contained in the artifact
+  (deb version, `dxrt-cli -g fw.bin` incl. build suffix, `dx_stream/release.ver`); dx_stream
+  is rebuilt whenever dx_rt changes. Installed versions are recorded in
+  `/var/lib/deepx/dx-runtime.ver`. To force a full reinstall on one device, run
+  `sudo touch /var/lib/deepx/dx-runtime.force`; the next time the install step runs it
+  reinstalls every target and removes the marker. This requires
   outbound internet on the edge device (but no S3 credentials, since the bucket is public).
   Populate the bucket with `scripts/publish-dx-runtime-artifacts.sh`; DEEPX is responsible
   for the artifacts' availability.
