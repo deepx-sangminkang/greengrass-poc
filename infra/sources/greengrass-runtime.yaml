@@ -20,17 +20,20 @@ Parameters:
       coexist in the same account.
   DxRuntimeComponentVersion:
     Type: String
-    Default: "2.4.0"
-    Description: Existing published version of the com.deepx.dx-runtime component to deploy.
+    Default: "2.5.1"
+    # Only the bundle this template's recipe and DxRuntimeArtifactBaseUrl match;
+    # earlier dx-runtime releases are deprecated and not selectable.
+    AllowedValues: ["2.5.1"]
+    Description: Version of the com.deepx.dx-runtime component to publish and deploy (DEEPX-AI/dx-runtime release).
   DxRuntimeArtifactBaseUrl:
     Type: String
-    Default: "https://deepx-public-bucket.s3.ap-northeast-2.amazonaws.com/dx-runtime/v2.4.0"
+    Default: "https://deepx-public-bucket.s3.ap-northeast-2.amazonaws.com/dx-runtime/v2.5.1"
     Description: >-
       Public S3 base URL for the DX-Runtime install artifacts the component
       downloads at deploy time. The vX.Y.Z prefix is an immutable bundle matching
-      the component version: dxrt-driver-dkms_2.5.1-2_all.deb (NPU driver),
-      libdxrt-bin_3.4.0_{amd64,arm64}.deb (dx_rt prebuilt Debian package),
-      fw.bin (2.7.3), and dx_stream.tar.gz (dx_stream staging v3.1.0).
+      the component version (DEEPX-AI/dx-runtime v2.5.1): dxrt-driver-dkms_2.7.1-2_all.deb (NPU driver),
+      libdxrt-bin_3.5.1_{amd64,arm64}.deb (dx_rt prebuilt Debian package),
+      fw.bin (2.8.1, M.2), dx_stream.tar.gz (v3.2.1), versions.txt and SHA256SUMS.
 
 Conditions:
   HasThingGroupName: !Not [!Equals [!Ref ThingGroupName, ""]]
@@ -322,8 +325,8 @@ Resources:
                   # Public S3 base URL + artifact keys. Downloads use unauthenticated HTTPS, so no
                   # S3 IAM grant on the token-exchange role is required (the bucket is public).
                   ARTIFACT_BASE_URL="{{ artifact_base_url }}"
-                  DRIVER_DEB="dxrt-driver-dkms_2.5.1-2_all.deb"
-                  DXRT_DEB_VERSION="3.4.0"
+                  DRIVER_DEB="dxrt-driver-dkms_2.7.1-2_all.deb"
+                  DXRT_DEB_VERSION="3.5.1"
                   FW_BIN="fw.bin"
                   DXSTREAM_TARBALL="dx_stream.tar.gz"
                   DXRT_CLI="/usr/local/bin/dxrt-cli"

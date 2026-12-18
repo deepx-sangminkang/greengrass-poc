@@ -60,9 +60,9 @@ all compute uses IAM roles.
 
 - **Edge runtime artifacts:** each core device downloads four prebuilt artifacts over
   unauthenticated HTTPS from the public bucket `DxRuntimeArtifactBaseUrl` (default
-  `https://deepx-public-bucket.s3.ap-northeast-2.amazonaws.com/dx-runtime`):
-  `dxrt-driver-dkms_2.5.1-2_all.deb`, `libdxrt-bin_3.4.0_{amd64,arm64}.deb` (dx_rt prebuilt
-  Debian package), `fw.bin`, and `dx_stream.tar.gz`. On first deployment it installs the NPU
+  `https://deepx-public-bucket.s3.ap-northeast-2.amazonaws.com/dx-runtime/v2.5.1`, built from DEEPX-AI/dx-runtime v2.5.1):
+  `dxrt-driver-dkms_2.7.1-2_all.deb`, `libdxrt-bin_3.5.1_{amd64,arm64}.deb` (dx_rt prebuilt
+  Debian package), `fw.bin` (2.8.1), and `dx_stream.tar.gz` (3.2.1). On first deployment it installs the NPU
   driver and dx_rt via `apt`, builds dx_stream from source, and flashes the firmware
   (`dxrt-cli -u fw.bin`), in the order driver → dx_rt → dx_fw → dx_stream. On later runs
   each target is skipped when the device already has the version contained in the artifact
