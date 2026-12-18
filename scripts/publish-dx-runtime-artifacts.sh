@@ -2,81 +2,114 @@
 #
 # publish-dx-runtime-artifacts.sh
 #
-# Builds the DX-Runtime install artifacts and uploads them to the public S3
-# bucket that the com.deepx.dx-runtime Greengrass component downloads from at
-# deploy time (see infra/sources/greengrass-runtime.yaml and
+# Builds the DX-Runtime install artifacts from one DEEPX-AI/dx-runtime release
+# and uploads them to the public S3 bucket that the com.deepx.dx-runtime
+# Greengrass component downloads from at deploy time (see
+# infra/sources/greengrass-runtime.yaml and
 # infra/dx-compiler-greengrass-marketplace.yaml).
 #
-# Artifacts produced (keys under s3://$BUCKET/$PREFIX/):
-#   dxrt-driver-dkms_2.5.1-2_all.deb  NPU Linux driver (DKMS), from dx_rt_npu_linux_driver staging
-#   libdxrt-bin_3.4.0_amd64.deb       dx_rt prebuilt Debian package (x86_64), from dx_rt staging
-#   libdxrt-bin_3.4.0_arm64.deb       dx_rt prebuilt Debian package (aarch64), from dx_rt staging
-#   fw.bin                            firmware, from dx_fw staging m1/2.7.1/mdot2
-#   dx_stream.tar.gz                  dx_stream staging branch
+# Every artifact comes from the submodule commit that dx-runtime pins at
+# DX_RUNTIME_REF (default: main), and every version and path is read from those
+# submodules' release.ver, so nothing here needs editing for a new release.
+#
+# Artifacts produced (keys under s3://$BUCKET/$PREFIX/, PREFIX defaults to
+# dx-runtime/v<dx-runtime release.ver>):
+#   dxrt-driver-dkms_<ver>_all.deb   NPU Linux driver (DKMS)    dx_rt_npu_linux_driver release/<ver>/
+#   libdxrt-bin_<ver>_amd64.deb      dx_rt prebuilt package     dx_rt release/<ver>/
+#   libdxrt-bin_<ver>_arm64.deb      dx_rt prebuilt package     dx_rt release/<ver>/
+#   fw.bin                           DX-M1 M.2 firmware         dx_fw m1/<ver>/mdot2/fw.bin
+#   dx_stream.tar.gz                 dx_stream source tree      dx_stream (no .git)
+#   versions.txt, SHA256SUMS         provenance
 #
 # On the device the build/flash order is:
 #   dx_rt_npu_linux_driver -> dx_rt -> dx_fw -> dx_stream
 #
-# Requirements: git (with credentials for the private DEEPX-AI repos), tar,
-# curl, and the AWS CLI with write access to the target bucket.
+# Requirements: git (with read access to the DEEPX-AI repos), tar, sha256sum,
+# and, unless DX_ARTIFACT_DRY_RUN=1, the AWS CLI with write access to the bucket.
 #
 # Usage:
-#   ./scripts/publish-dx-runtime-artifacts.sh
-#   DX_ARTIFACT_BUCKET=my-bucket DX_ARTIFACT_PREFIX=dx-runtime ./scripts/publish-dx-runtime-artifacts.sh
+#   DX_ARTIFACT_DRY_RUN=1 ./scripts/publish-dx-runtime-artifacts.sh   # build only, keep output dir
+#   ./scripts/publish-dx-runtime-artifacts.sh                          # build + upload
+#   DX_RUNTIME_REF=v2.5.1 DX_ARTIFACT_PREFIX=dx-runtime/v2.5.1 ./scripts/publish-dx-runtime-artifacts.sh
 #
 set -euo pipefail
 
 BUCKET="${DX_ARTIFACT_BUCKET:-deepx-public-bucket}"
-PREFIX="${DX_ARTIFACT_PREFIX:-dx-runtime}"
 REGION="${AWS_REGION:-ap-northeast-2}"
-
-DRIVER_REPO="${DX_DRIVER_REPO:-https://github.com/DEEPX-AI/dx_rt_npu_linux_driver.git}"
-DRIVER_REF="${DX_DRIVER_REF:-staging}"
-DRIVER_DEB_PATH="${DX_DRIVER_DEB_PATH:-release/2.5.1/dxrt-driver-dkms_2.5.1-2_all.deb}"
-DRIVER_DEB="$(basename "$DRIVER_DEB_PATH")"
-DXRT_REPO="${DX_RT_REPO:-https://github.com/DEEPX-AI/dx_rt.git}"
-DXRT_REF="${DX_RT_REF:-staging}"
-DXRT_DEB_AMD64_PATH="${DX_RT_DEB_AMD64_PATH:-release/3.4.0/libdxrt-bin_3.4.0_amd64.deb}"
-DXRT_DEB_ARM64_PATH="${DX_RT_DEB_ARM64_PATH:-release/3.4.0/libdxrt-bin_3.4.0_arm64.deb}"
-FW_REPO="${DX_FW_REPO:-https://github.com/DEEPX-AI/dx_fw.git}"
-FW_REF="${DX_FW_REF:-staging}"
-FW_PATH="${DX_FW_PATH:-m1/2.7.1/mdot2/fw.bin}"
-DXSTREAM_REPO="${DX_STREAM_REPO:-https://github.com/DEEPX-AI/dx_stream.git}"
-DXSTREAM_REF="${DX_STREAM_REF:-staging}"
+RUNTIME_REPO="${DX_RUNTIME_REPO:-https://github.com/DEEPX-AI/dx-runtime.git}"
+RUNTIME_REF="${DX_RUNTIME_REF:-main}"
+FW_BOARD="${DX_FW_BOARD:-mdot2}"   # DX-M1 M.2 module
+DRY_RUN="${DX_ARTIFACT_DRY_RUN:-}"
 
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+if [ -z "$DRY_RUN" ]; then trap 'rm -rf "$WORK"' EXIT; fi
 OUT="$WORK/out"
 mkdir -p "$OUT"
 cd "$WORK"
 
-# ponytail: shallow full clone just to copy one file out of the driver/fw repos.
-# Wasteful vs sparse-checkout, but robust across private repos and git versions;
-# switch to `git sparse-checkout` if these repos grow large.
-echo "==> [1/4] dx_rt_npu_linux_driver: ${DRIVER_REF}:${DRIVER_DEB_PATH}"
-git clone --depth 1 --branch "$DRIVER_REF" "$DRIVER_REPO" driver
-cp "driver/${DRIVER_DEB_PATH}" "$OUT/${DRIVER_DEB}"
+ver() { sed -n '1s/^v//p' "$1/release.ver" | tr -d ' \r'; }
 
-echo "==> [2/4] dx_rt: ${DXRT_REF} prebuilt Debian packages (amd64 + arm64)"
-git clone --depth 1 --branch "$DXRT_REF" "$DXRT_REPO" dx_rt
-cp "dx_rt/${DXRT_DEB_AMD64_PATH}" "$OUT/$(basename "$DXRT_DEB_AMD64_PATH")"
-cp "dx_rt/${DXRT_DEB_ARM64_PATH}" "$OUT/$(basename "$DXRT_DEB_ARM64_PATH")"
+echo "==> dx-runtime ${RUNTIME_REF}"
+git clone --quiet --depth 1 --branch "$RUNTIME_REF" "$RUNTIME_REPO" dx-runtime
+cd dx-runtime
+# Only the four submodules the component installs (dx_app is not shipped).
+git submodule update --init --depth 1 -- dx_rt_npu_linux_driver dx_rt dx_fw dx_stream
+RUNTIME_VER="$(ver .)"
+PREFIX="${DX_ARTIFACT_PREFIX:-dx-runtime/v${RUNTIME_VER}}"
 
-echo "==> [3/4] dx_fw: ${FW_REF}:${FW_PATH}"
-git clone --depth 1 --branch "$FW_REF" "$FW_REPO" dx_fw
-cp "dx_fw/${FW_PATH}" "$OUT/fw.bin"
+DRIVER_VER="$(ver dx_rt_npu_linux_driver)"
+DXRT_VER="$(ver dx_rt)"
+FW_VER="$(ver dx_fw)"
+DXSTREAM_VER="$(ver dx_stream)"
 
-echo "==> [4/4] dx_stream: ${DXSTREAM_REF}"
-git clone --depth 1 --branch "$DXSTREAM_REF" "$DXSTREAM_REPO" dx_stream
+echo "==> [1/4] driver ${DRIVER_VER}"
+shopt -s nullglob
+driver_debs=(dx_rt_npu_linux_driver/release/"$DRIVER_VER"/dxrt-driver-dkms_*_all.deb)
+[ "${#driver_debs[@]}" -eq 1 ] || { echo "expected one driver deb in release/${DRIVER_VER}, found ${#driver_debs[@]}" >&2; exit 1; }
+DRIVER_DEB="$(basename "${driver_debs[0]}")"
+cp "${driver_debs[0]}" "$OUT/"
+
+echo "==> [2/4] dx_rt ${DXRT_VER} (amd64 + arm64)"
+for arch in amd64 arm64; do
+  cp "dx_rt/release/${DXRT_VER}/libdxrt-bin_${DXRT_VER}_${arch}.deb" "$OUT/"
+done
+
+echo "==> [3/4] firmware ${FW_VER} (${FW_BOARD})"
+cp "dx_fw/m1/${FW_VER}/${FW_BOARD}/fw.bin" "$OUT/fw.bin"
+
+echo "==> [4/4] dx_stream ${DXSTREAM_VER}"
 rm -rf dx_stream/.git
 tar czf "$OUT/dx_stream.tar.gz" dx_stream
 
+{
+  echo "dx-runtime=v${RUNTIME_VER} ($(git rev-parse HEAD))"
+  for s in dx_rt_npu_linux_driver dx_rt dx_fw; do echo "${s}=v$(ver "$s") ($(git -C "$s" rev-parse HEAD))"; done
+  echo "dx_stream=v${DXSTREAM_VER} ($(git ls-tree HEAD dx_stream | cut -d' ' -f3 | cut -f1))"
+  echo "fw_board=${FW_BOARD}"
+} > "$OUT/versions.txt"
+(cd "$OUT" && sha256sum -- *.deb fw.bin dx_stream.tar.gz > SHA256SUMS)
+cat "$OUT/versions.txt"
+(cd "$OUT" && ls -l)
+
+if [ -n "$DRY_RUN" ]; then
+  echo
+  echo "Dry run: not uploading. Artifacts kept in $OUT"
+  echo "Would upload to s3://${BUCKET}/${PREFIX}/ (region ${REGION})"
+  exit 0
+fi
+
+# A release prefix is immutable once devices may have pulled from it.
+if aws s3 ls "s3://${BUCKET}/${PREFIX}/" --region "$REGION" >/dev/null 2>&1; then
+  echo "s3://${BUCKET}/${PREFIX}/ already exists; refusing to overwrite. Set DX_ARTIFACT_PREFIX to a new path." >&2
+  exit 1
+fi
+
 echo "==> Uploading to s3://${BUCKET}/${PREFIX}/ (region ${REGION})"
-for f in "$DRIVER_DEB" "$(basename "$DXRT_DEB_AMD64_PATH")" "$(basename "$DXRT_DEB_ARM64_PATH")" fw.bin dx_stream.tar.gz; do
+for f in "$DRIVER_DEB" "libdxrt-bin_${DXRT_VER}_amd64.deb" "libdxrt-bin_${DXRT_VER}_arm64.deb" fw.bin dx_stream.tar.gz versions.txt SHA256SUMS; do
   aws s3 cp "$OUT/$f" "s3://${BUCKET}/${PREFIX}/${f}" --region "$REGION"
-  echo "    uploaded ${f}"
 done
 
 echo
-echo "Done. Component download base URL:"
-echo "  https://${BUCKET}.s3.${REGION}.amazonaws.com/${PREFIX}/"
+echo "Done. Component download base URL (DxRuntimeArtifactBaseUrl):"
+echo "  https://${BUCKET}.s3.${REGION}.amazonaws.com/${PREFIX}"
+echo "Recipe values: DRIVER_DEB=\"${DRIVER_DEB}\"  DXRT_DEB_VERSION=\"${DXRT_VER}\""
